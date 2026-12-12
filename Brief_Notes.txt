@@ -1,0 +1,41 @@
+Implementation decisions
+
+1. All business logic is in one service layer (services.py). Views only check input and call a service function. Each state change runs in a single transaction, so the rules are enforced the same way from the API, the periodic job and the tests.
+
+2. Money is protected in two places. The code takes row locks in a fixed order (session first, then wallet) so 
+   concurrent requests can't double-spend or deadlock. The database then enforces the same rules independently:
+
+    the balance can't go negative;
+    a user can have only one in-progress session;
+    a billed minute can't be written twice;
+    a recharge can produce only one credit.
+
+3. Every balance change is a ledger row. The wallet balance is a cached total and WalletTransaction is the audit trail. 
+   Each row stores balance_after, so any balance can be reconstructed and checked.
+
+4. Duplicate callbacks and duplicate billing are no-ops.
+    - For recharges, the recharge row is locked and its status checked. 
+      A repeated success callback returns 200 with credited_now: false and credits nothing.
+    - For billing, the session stores billed_minutes. Each billing call works out due − billed and charges only the difference, 
+      so repeated triggers do nothing.
+
+5. Billing is prepaid per minute. Minute 1 is charged at start. Each later minute is charged when it begins, 
+   and a started minute counts as billed. I chose this because it fits "can the wallet cover the next minute?" 
+   and keeps the 3 minutes = ₹150 example true. If the next minutes can't be paid, the affordable ones are charged, 
+   then the system ends the session with ended_by=system and end_reason=insufficient_balance. 
+   duration_seconds records only the paid talk time, even if the billing job runs late.
+
+6. Billing cost doesn't grow with session length. One ledger row covers a batch of minutes, so there is no per-minute loop. 
+   The periodic job queries a partial index on next_bill_at, so its cost depends on the sessions actually due, 
+   not on total sessions.
+
+7. The state machine is a lookup table. Valid moves are stored as dict[status] → frozenset, so checking a transition is a single lookup. 
+   Invalid moves raise errors that return HTTP 400 with a clear message. 
+   I added a cancel transition for sessions that haven't started.
+
+
+8. The rate is frozen at start. The per-minute rate is copied from the provider when the session is assigned and is never 
+   read from the provider again, so later price changes can't affect a running session.
+
+9. The admin is read-only for money and state. Staff can inspect wallets, 
+    sessions and the ledger but can't edit them, so nobody can bypass the locks and the ledger.
